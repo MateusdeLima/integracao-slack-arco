@@ -1,0 +1,946 @@
+require("dotenv").config();
+
+const {
+  executarConsultaCatalogo
+} = require("./metabase");
+
+// ========================================
+// CONFIGURAÇÃO
+// ========================================
+
+const CONFIG_SINCRONIZACAO = Object.freeze({
+  versao: "1.2",
+  versaoMotor: "1.2",
+  validadeAprovacaoMs: 15 * 60 * 1000,
+  consultaMetabase: "renovacoes_regiao",
+  perguntaId: 40,
+  timeoutMs: 60000,
+
+  regioes: [
+    "Centro-Oeste",
+    "Nordeste",
+    "Norte",
+    "Sudeste",
+    "Sul"
+  ],
+
+  acoes: [
+    "simular",
+    "executar",
+    "status",
+    "historico"
+  ]
+});
+
+// ========================================
+// NORMALIZAR REGIÃO
+// ========================================
+
+function normalizarRegiao(regiao) {
+  return String(regiao)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toLowerCase();
+}
+
+// ========================================
+// VALIDAR CONFIGURAÇÃO
+// ========================================
+
+function validarConfiguracao() {
+  const obrigatorias = [
+    "APPS_SCRIPT_URL",
+    "APPS_SCRIPT_API_KEY",
+    "SINCRONIZACAO_API_KEY"
+  ];
+
+  const ausentes = obrigatorias.filter(
+    nome => !process.env[nome]?.trim()
+  );
+
+  if (ausentes.length > 0) {
+    throw new Error(
+      "Variáveis ausentes: " +
+      ausentes.join(", ")
+    );
+  }
+
+  const url = new URL(
+    process.env.APPS_SCRIPT_URL
+  );
+
+  if (
+    url.protocol !== "https:" ||
+    url.hostname !== "script.google.com" ||
+    !url.pathname.endsWith("/exec")
+  ) {
+    throw new Error(
+      "URL da API de sincronização inválida."
+    );
+  }
+
+  return true;
+}
+
+// ========================================
+// VALIDAR REGISTROS
+// ========================================
+
+function validarRegistros(registros) {
+  const regioes =
+    CONFIG_SINCRONIZACAO.regioes;
+
+  if (!Array.isArray(registros)) {
+    throw new Error(
+      "Registros devem ser um array."
+    );
+  }
+
+  if (registros.length !== regioes.length) {
+    throw new Error(
+      "Esperados exatamente cinco registros."
+    );
+  }
+
+  const encontrados = new Set();
+
+  const resultado = registros.map(registro => {
+
+    if (
+      !registro ||
+      typeof registro.regiao !== "string"
+    ) {
+      throw new Error(
+        "Registro ou região inválida."
+      );
+    }
+
+    const chave = normalizarRegiao(
+      registro.regiao
+    );
+
+    const regiao = regioes.find(
+      nome =>
+        normalizarRegiao(nome) === chave
+    );
+
+    if (!regiao) {
+      throw new Error(
+        "Região não autorizada."
+      );
+    }
+
+    if (encontrados.has(chave)) {
+      throw new Error(
+        "Região duplicada: " + regiao
+      );
+    }
+
+    encontrados.add(chave);
+
+    const meta = registro.meta;
+    const realizado = registro.realizado;
+
+    if (
+      !Number.isSafeInteger(meta) ||
+      meta <= 0
+    ) {
+      throw new Error(
+        "Meta inválida: " + regiao
+      );
+    }
+
+    if (
+      !Number.isSafeInteger(realizado) ||
+      realizado < 0
+    ) {
+      throw new Error(
+        "Realizado inválido: " + regiao
+      );
+    }
+
+    return {
+      regiao,
+      meta,
+      realizado
+    };
+  });
+
+  const metaTotal = resultado.reduce(
+    (total, r) => total + r.meta,
+    0
+  );
+
+  const realizadoTotal = resultado.reduce(
+    (total, r) => total + r.realizado,
+    0
+  );
+
+  if (
+    !Number.isSafeInteger(metaTotal) ||
+    !Number.isSafeInteger(realizadoTotal)
+  ) {
+    throw new Error(
+      "Totais fora do limite numérico."
+    );
+  }
+
+  return resultado.sort(
+    (a, b) => a.regiao.localeCompare(b.regiao)
+  );
+}
+
+// ========================================
+// CONSOLIDAR REGISTROS
+// ========================================
+
+function consolidarRegistros(registros) {
+  const dados = validarRegistros(registros);
+
+  const metaTotal = dados.reduce(
+    (total, r) => total + r.meta,
+    0
+  );
+
+  const realizadoTotal = dados.reduce(
+    (total, r) => total + r.realizado,
+    0
+  );
+
+  return {
+    totalRegioes: dados.length,
+
+    metaTotal,
+
+    realizadoTotal,
+
+    atingimento: Number(
+      (
+        realizadoTotal / metaTotal * 100
+      ).toFixed(2)
+    ),
+
+    gap: metaTotal - realizadoTotal
+  };
+}
+
+// ========================================
+// TRANSFORMAR DADOS DO METABASE
+// ========================================
+
+function transformarDadosMetabase(resposta) {
+
+  if (
+    !resposta ||
+    resposta.sucesso !== true
+  ) {
+    throw new Error(
+      "Resposta inválida do Metabase."
+    );
+  }
+
+  if (
+    resposta.perguntaId !==
+    CONFIG_SINCRONIZACAO.perguntaId
+  ) {
+    throw new Error(
+      "Pergunta do Metabase não autorizada."
+    );
+  }
+
+  if (
+    !Array.isArray(resposta.colunas) ||
+    !Array.isArray(resposta.registros)
+  ) {
+    throw new Error(
+      "Estrutura inválida do Metabase."
+    );
+  }
+
+  const esperadas = [
+    ["regiao", "Regiao"],
+    ["sum", "Soma de Meta"],
+    ["sum_2", "Soma de Realizado"]
+  ];
+
+  const colunasValidas = esperadas.every(
+    ([nome, exibicao]) =>
+      resposta.colunas.some(
+        coluna =>
+          coluna.nome === nome &&
+          coluna.exibicao === exibicao
+      )
+  );
+
+  if (
+    !colunasValidas ||
+    resposta.colunas.length !== 3
+  ) {
+    throw new Error(
+      "Colunas inesperadas no Metabase."
+    );
+  }
+
+  const registros = resposta.registros.map(
+    registro => ({
+      regiao: registro.regiao,
+      meta: registro.sum,
+      realizado: registro.sum_2
+    })
+  );
+
+  return validarRegistros(registros);
+}
+
+// ========================================
+// EXTRAIR DADOS REAIS DO METABASE
+// ========================================
+
+async function extrairDadosMetabase() {
+
+  console.log(
+    "[SINCRONIZAÇÃO] Extraindo dados do Metabase..."
+  );
+
+  const resposta =
+    await executarConsultaCatalogo(
+      CONFIG_SINCRONIZACAO.consultaMetabase
+    );
+
+  const registros =
+    transformarDadosMetabase(resposta);
+
+  const indicadores =
+    consolidarRegistros(registros);
+
+  return {
+    sucesso: true,
+
+    fonte: "Metabase",
+
+    perguntaId: resposta.perguntaId,
+
+    dataExtracao: new Date().toISOString(),
+
+    tempoConsultaMs: resposta.tempoExecucaoMs,
+
+    registros,
+
+    indicadores
+  };
+}
+
+// ========================================
+// AUTORIZAÇÃO INTERNA
+// ========================================
+
+const AUTORIZACAO_INTERNA = Symbol(
+  "execucao autorizada"
+);
+
+// ========================================
+// COMUNICAR COM GOOGLE APPS SCRIPT
+// ========================================
+
+async function requisitarSincronizacao(
+  acao,
+  opcoes = {},
+  autorizacao
+) {
+
+  if (
+    acao === "executar" &&
+    autorizacao !== AUTORIZACAO_INTERNA
+  ) {
+    throw new Error(
+      "Execução direta proibida."
+    );
+  }
+
+  validarConfiguracao();
+
+  if (
+    !CONFIG_SINCRONIZACAO.acoes.includes(acao)
+  ) {
+    throw new Error(
+      "Ação de sincronização inválida."
+    );
+  }
+
+  const payload = {
+    apiKey: process.env.APPS_SCRIPT_API_KEY,
+
+    sincronizacaoApiKey:
+      process.env.SINCRONIZACAO_API_KEY,
+
+    comando: "/sincronizacao",
+
+    acao
+  };
+
+  if (
+    acao === "simular" ||
+    acao === "executar"
+  ) {
+
+    if (
+      !["Metabase", "Simulacao"].includes(
+        opcoes.fonte
+      )
+    ) {
+      throw new Error(
+        "Fonte de dados inválida ou ausente."
+      );
+    }
+
+    if (
+      acao === "executar" &&
+      opcoes.fonte !== "Metabase"
+    ) {
+      throw new Error(
+        "Execução de dados simulados proibida."
+      );
+    }
+
+    payload.fonte = opcoes.fonte;
+
+    payload.registros =
+      validarRegistros(opcoes.registros);
+
+    if (
+      typeof opcoes.dataExtracao !== "string" ||
+      !Number.isFinite(
+        Date.parse(opcoes.dataExtracao)
+      )
+    ) {
+      throw new Error(
+        "Data de extração inválida."
+      );
+    }
+
+    payload.dataExtracao =
+      new Date(opcoes.dataExtracao).toISOString();
+  }
+
+  if (acao === "historico") {
+
+    const limite = opcoes.limite ?? 10;
+
+    if (
+      !Number.isSafeInteger(limite) ||
+      limite < 1 ||
+      limite > 50
+    ) {
+      throw new Error(
+        "Limite de histórico inválido."
+      );
+    }
+
+    payload.limite = limite;
+  }
+
+  console.log(
+    "[SINCRONIZAÇÃO] Ação solicitada: " +
+    acao
+  );
+
+  const resposta = await fetch(
+    process.env.APPS_SCRIPT_URL,
+    {
+      method: "POST",
+
+      headers: {
+        "Content-Type": "application/json"
+      },
+
+      body: JSON.stringify(payload),
+
+      redirect: "follow",
+
+      signal: AbortSignal.timeout(
+        CONFIG_SINCRONIZACAO.timeoutMs
+      )
+    }
+  );
+
+  if (!resposta.ok) {
+    throw new Error(
+      "Falha HTTP na sincronização: " +
+      resposta.status
+    );
+  }
+
+  const conteudo = await resposta.text();
+
+  let dados;
+
+  try {
+    dados = JSON.parse(conteudo);
+
+  } catch {
+    throw new Error(
+      "A API não retornou um JSON válido."
+    );
+  }
+
+  if (
+    !dados ||
+    typeof dados.sucesso !== "boolean"
+  ) {
+    throw new Error(
+      "Resposta de sincronização inválida."
+    );
+  }
+
+  validarRespostaSincronizacao(
+    acao,
+    dados,
+    payload
+  );
+
+  return dados;
+}
+
+// ========================================
+// CONSULTAR STATUS
+// ========================================
+
+async function consultarStatusSincronizacao() {
+  return requisitarSincronizacao("status");
+}
+
+// ========================================
+// CONSULTAR HISTÓRICO
+// ========================================
+
+async function consultarHistoricoSincronizacao(
+  limite = 10
+) {
+  return requisitarSincronizacao(
+    "historico",
+    { limite }
+  );
+}
+
+// ========================================
+// FUNÇÃO AUXILIAR DE VALIDAÇÃO
+// ========================================
+
+function exigir(condicao, mensagem) {
+  if (!condicao) {
+    throw new Error(mensagem);
+  }
+}
+
+// ========================================
+// VALIDAR RESPOSTA DO MOTOR V1.2
+// ========================================
+
+function validarRespostaSincronizacao(
+  acao,
+  dados,
+  payload = {}
+) {
+
+  exigir(
+    dados &&
+    typeof dados.sucesso === "boolean",
+    "Resposta inválida."
+  );
+
+  if (!dados.sucesso) {
+    return dados;
+  }
+
+  exigir(
+    dados.versao ===
+      CONFIG_SINCRONIZACAO.versaoMotor,
+    "Versão remota incompatível."
+  );
+
+  if (acao === "status") {
+
+    exigir(
+      typeof dados.escritaHabilitada === "boolean",
+      "Status inválido."
+    );
+
+  } else if (acao === "historico") {
+
+    exigir(
+      Array.isArray(dados.historico),
+      "Histórico inválido."
+    );
+
+  } else {
+
+    const totais = consolidarRegistros(
+      payload.registros
+    );
+
+    exigir(
+      dados.modo === acao &&
+      dados.fonte === payload.fonte &&
+      typeof dados.idSincronizacao === "string" &&
+      dados.idSincronizacao.length > 0 &&
+      dados.registrosExtraidos === 5 &&
+      dados.metaTotal === totais.metaTotal &&
+      dados.realizadoTotal === totais.realizadoTotal &&
+      Array.isArray(dados.alteracoes) &&
+      typeof dados.historicoRegistrado === "boolean",
+      "Relatório incompatível."
+    );
+
+    const vistos = new Set();
+
+    for (const r of dados.alteracoes) {
+
+      const novo = payload.registros.find(
+        n => n.regiao === r.regiao
+      );
+
+      exigir(
+        novo &&
+        !vistos.has(r.regiao) &&
+        r.alterado === true &&
+        typeof r.percentualAlterado === "boolean" &&
+        Number.isSafeInteger(r.metaAnterior) &&
+        r.metaAnterior > 0 &&
+        Number.isSafeInteger(r.realizadoAnterior) &&
+        r.realizadoAnterior >= 0 &&
+        r.metaNova === novo.meta &&
+        r.realizadoNovo === novo.realizado &&
+        (
+          r.percentualAlterado ||
+          r.metaAnterior !== r.metaNova ||
+          r.realizadoAnterior !== r.realizadoNovo
+        ),
+        "Alteração inválida no relatório."
+      );
+
+      vistos.add(r.regiao);
+    }
+
+    exigir(
+      acao === "simular"
+        ? (
+            dados.status === "SIMULADO" &&
+            dados.registrosAtualizados === 0
+          )
+        : (
+            (
+              dados.status === "SUCESSO" &&
+              dados.alteracoes.length > 0 &&
+              dados.registrosAtualizados ===
+                dados.alteracoes.length
+            ) ||
+            (
+              dados.status === "SEM_ALTERACOES" &&
+              dados.alteracoes.length === 0 &&
+              dados.registrosAtualizados === 0
+            )
+          ),
+      "Status ou contagem incompatível."
+    );
+  }
+
+  return dados;
+}
+
+// ========================================
+// ASSINATURA DOS REGISTROS
+// ========================================
+
+function assinaturaRegistros(registros) {
+
+  return JSON.stringify(
+    validarRegistros(registros)
+  );
+}
+
+// ========================================
+// ASSINATURA DAS ALTERAÇÕES
+// ========================================
+
+function assinaturaAlteracoes(alteracoes) {
+
+  return JSON.stringify(
+    alteracoes.map(r => ({
+      regiao: r.regiao,
+      metaAnterior: r.metaAnterior,
+      metaNova: r.metaNova,
+      realizadoAnterior: r.realizadoAnterior,
+      realizadoNovo: r.realizadoNovo,
+      percentualAlterado: r.percentualAlterado
+    })).sort(
+      (a, b) => a.regiao.localeCompare(b.regiao)
+    )
+  );
+}
+
+// ========================================
+// CONTROLE DE APROVAÇÕES
+// ========================================
+
+// Aprovação válida apenas no mesmo
+// processo Node.js.
+
+const aprovacoes = new WeakMap();
+
+// ========================================
+// SIMULAR SINCRONIZAÇÃO REAL
+// ========================================
+
+async function simularSincronizacao() {
+
+  const extracao =
+    await extrairDadosMetabase();
+
+  const resposta =
+    await requisitarSincronizacao(
+      "simular",
+      extracao
+    );
+
+  const resultado = {
+    ...resposta,
+
+    extracao: extracao.indicadores,
+
+    perguntaId: extracao.perguntaId
+  };
+
+  if (
+    resposta.sucesso &&
+    resposta.historicoRegistrado
+  ) {
+
+    aprovacoes.set(resultado, {
+
+      registros: assinaturaRegistros(
+        extracao.registros
+      ),
+
+      alteracoes: assinaturaAlteracoes(
+        resposta.alteracoes
+      ),
+
+      criadaEm: Date.now()
+    });
+  }
+
+  return resultado;
+}
+
+// ========================================
+// EXECUTAR SINCRONIZAÇÃO AUTORIZADA
+// ========================================
+
+async function executarSincronizacao(
+  opcoes = {}
+) {
+
+  exigir(
+    opcoes.confirmar === true,
+    "Confirmação explícita obrigatória."
+  );
+
+  const aprovada = aprovacoes.get(
+    opcoes.simulacaoAprovada
+  );
+
+  exigir(
+    aprovada,
+    "Simulação aprovada obrigatória no mesmo processo."
+  );
+
+  // Impedir reutilização da aprovação.
+
+  aprovacoes.delete(
+    opcoes.simulacaoAprovada
+  );
+
+  const verificarValidade = () => exigir(
+    Date.now() - aprovada.criadaEm <=
+      CONFIG_SINCRONIZACAO.validadeAprovacaoMs,
+    "Aprovação expirada."
+  );
+
+  verificarValidade();
+
+  const status =
+    await consultarStatusSincronizacao();
+
+  exigir(
+    status.sucesso === true &&
+    status.escritaHabilitada === true,
+    "Escrita desabilitada ou status indisponível."
+  );
+
+  // Realizar nova extração.
+
+  const extracao =
+    await extrairDadosMetabase();
+
+  exigir(
+    assinaturaRegistros(extracao.registros) ===
+      aprovada.registros,
+    "Dados do Metabase mudaram. Nova aprovação necessária."
+  );
+
+  // Realizar nova simulação de conferência.
+
+  const previa =
+    await requisitarSincronizacao(
+      "simular",
+      extracao
+    );
+
+  exigir(
+    previa.sucesso &&
+    previa.historicoRegistrado &&
+    assinaturaAlteracoes(previa.alteracoes) ===
+      aprovada.alteracoes,
+    "Alterações divergentes. Nova aprovação necessária."
+  );
+
+  verificarValidade();
+
+  // Não repetir automaticamente.
+  // Um timeout pode ocorrer após a escrita remota.
+
+  return requisitarSincronizacao(
+    "executar",
+    extracao,
+    AUTORIZACAO_INTERNA
+  );
+}
+
+// ========================================
+// FORMATAR RELATÓRIO
+// ========================================
+
+function formatarRelatorioSincronizacao(
+  relatorio
+) {
+
+  const linhas = [
+
+    "🔄 RELATÓRIO DE SINCRONIZAÇÃO",
+
+    "",
+
+    "Status: " +
+      (relatorio.status || "INDEFINIDO"),
+
+    "Sucesso: " +
+      (relatorio.sucesso ? "SIM" : "NÃO"),
+
+    "Fonte: " +
+      (relatorio.fonte || "-"),
+
+    "Modo: " +
+      (relatorio.modo || "-"),
+
+    "ID: " +
+      (relatorio.idSincronizacao || "-"),
+
+    "",
+
+    "Registros extraídos: " +
+      (relatorio.registrosExtraidos ?? "-"),
+
+    "Registros atualizados: " +
+      (relatorio.registrosAtualizados ?? "-"),
+
+    "Meta total: " +
+      (relatorio.metaTotal ?? "-"),
+
+    "Realizado total: " +
+      (relatorio.realizadoTotal ?? "-"),
+
+    "Duração: " +
+      (relatorio.duracaoMs ?? "-") +
+      " ms",
+
+    "",
+
+    "Histórico registrado: " +
+      (
+        relatorio.historicoRegistrado
+          ? "SIM"
+          : "NÃO"
+      ),
+
+    "Mensagem: " +
+      (
+        relatorio.mensagem ||
+        relatorio.erro ||
+        "-"
+      )
+  ];
+
+  if (
+    Array.isArray(relatorio.alteracoes) &&
+    relatorio.alteracoes.length > 0
+  ) {
+
+    linhas.push(
+      "",
+      "ALTERAÇÕES IDENTIFICADAS"
+    );
+
+    relatorio.alteracoes.forEach(r => {
+
+      linhas.push(
+        `${r.regiao}: ` +
+        `Meta ${r.metaAnterior} → ${r.metaNova}; ` +
+        `Realizado ${r.realizadoAnterior} → ` +
+        `${r.realizadoNovo}` +
+        (
+          r.percentualAlterado
+            ? "; Percentual: correção necessária"
+            : ""
+        )
+      );
+    });
+  }
+
+  return linhas.join("\n");
+}
+
+// ========================================
+// EXPORTAÇÕES
+// ========================================
+
+module.exports = {
+
+  CONFIG_SINCRONIZACAO,
+
+  validarConfiguracao,
+
+  validarRespostaSincronizacao,
+
+  normalizarRegiao,
+
+  validarRegistros,
+
+  consolidarRegistros,
+
+  transformarDadosMetabase,
+
+  extrairDadosMetabase,
+
+  requisitarSincronizacao,
+
+  consultarStatusSincronizacao,
+
+  consultarHistoricoSincronizacao,
+
+  simularSincronizacao,
+
+  executarSincronizacao,
+
+  formatarRelatorioSincronizacao
+};

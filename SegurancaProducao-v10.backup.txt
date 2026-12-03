@@ -1,0 +1,308 @@
+
+// ========================================
+// SEGURANÇA DO AMBIENTE DE PRODUÇÃO
+// VERSÃO 1.0
+// ========================================
+
+const CONFIG_AMBIENTE_PRODUCAO = Object.freeze({
+  versao: "1.0",
+  ambiente: "PRODUCAO",
+  propriedadeAmbiente: "AMBIENTE",
+  propriedadePlanilha: "PLANILHA_PRODUCAO_ID",
+  propriedadeEscrita:
+    "SINCRONIZACAO_ESCRITA_HABILITADA",
+
+  abasObrigatorias: Object.freeze([
+    "Dados_Renovacoes",
+    "Staging_Metabase",
+    "Historico_Sincronizacao",
+    "Backup_Renovacoes"
+  ])
+});
+
+
+// ========================================
+// OBTER PLANILHA AUTORIZADA
+// ========================================
+
+function obterPlanilhaProducaoSegura() {
+
+  const config = CONFIG_AMBIENTE_PRODUCAO;
+
+  const propriedades = PropertiesService
+    .getScriptProperties();
+
+  const ambiente = propriedades.getProperty(
+    config.propriedadeAmbiente
+  );
+
+  if (ambiente !== config.ambiente) {
+    throw new Error(
+      "Ambiente de produção não autorizado."
+    );
+  }
+
+  const idPlanilha = propriedades.getProperty(
+    config.propriedadePlanilha
+  );
+
+  if (
+    typeof idPlanilha !== "string" ||
+    !idPlanilha.trim()
+  ) {
+    throw new Error(
+      "Identificador da planilha de produção não configurado."
+    );
+  }
+
+  if (propriedades.getProperty("PLANILHA_TESTE_ID")) {
+    throw new Error(
+      "Configuração incompatível com produção."
+    );
+  }
+
+  const planilhaAtiva =
+    SpreadsheetApp.getActiveSpreadsheet();
+
+  if (
+    planilhaAtiva &&
+    planilhaAtiva.getId() !== idPlanilha
+  ) {
+    throw new Error(
+      "Planilha ativa diferente da planilha autorizada."
+    );
+  }
+
+  const planilha =
+    SpreadsheetApp.openById(idPlanilha);
+
+  if (
+    !planilha ||
+    planilha.getId() !== idPlanilha
+  ) {
+    throw new Error(
+      "Planilha de produção não autorizada."
+    );
+  }
+
+  if (
+    planilha.getName() ===
+    "Arco Educação - Ambiente de Testes de Sincronização"
+  ) {
+    throw new Error(
+      "Planilha TEST não permitida em produção."
+    );
+  }
+
+  return planilha;
+}
+
+
+// ========================================
+// VALIDAR AUTORIZAÇÃO DE ESCRITA
+// ========================================
+
+function validarEscritaAmbienteProducao() {
+
+  obterPlanilhaProducaoSegura();
+
+  const propriedades = PropertiesService
+    .getScriptProperties();
+
+  const escritaHabilitada =
+    propriedades.getProperty(
+      CONFIG_AMBIENTE_PRODUCAO.propriedadeEscrita
+    );
+
+  if (escritaHabilitada !== "true") {
+    throw new Error(
+      "Escrita bloqueada no ambiente PRODUCAO."
+    );
+  }
+
+  return true;
+}
+
+
+// ========================================
+// BLOQUEAR ESCRITA EM CASO DE EMERGÊNCIA
+// ========================================
+
+function bloquearEscritaProducao() {
+
+  const propriedades = PropertiesService
+    .getScriptProperties();
+
+  const chave =
+    CONFIG_AMBIENTE_PRODUCAO.propriedadeEscrita;
+
+  propriedades.setProperty(chave, "false");
+
+  if (
+    propriedades.getProperty(chave) !== "false"
+  ) {
+    throw new Error(
+      "Não foi possível confirmar o bloqueio de escrita."
+    );
+  }
+
+  Logger.log(
+    "PROTEÇÃO: Escrita de produção bloqueada."
+  );
+
+  return true;
+}
+
+
+// ========================================
+// TESTAR SEGURANÇA DE PRODUÇÃO
+// SOMENTE LEITURA
+// ========================================
+
+function testarSegurancaProducao() {
+
+  Logger.log(
+    "===== TESTE DE SEGURANÇA DE PRODUÇÃO ====="
+  );
+
+  Logger.log(
+    "VERSÃO: " +
+    CONFIG_AMBIENTE_PRODUCAO.versao
+  );
+
+  const propriedades = PropertiesService
+    .getScriptProperties();
+
+  let aprovados = 0;
+
+  function afirmar(condicao, mensagem) {
+
+    if (!condicao) {
+      throw new Error(
+        "REPROVADO: " + mensagem
+      );
+    }
+
+    aprovados++;
+
+    Logger.log(
+      "APROVADO: " + mensagem
+    );
+  }
+
+  // ======================================
+  // VALIDAR CONFIGURAÇÕES
+  // ======================================
+
+  afirmar(
+    propriedades.getProperty("AMBIENTE") ===
+      "PRODUCAO",
+    "Ambiente PRODUCAO configurado."
+  );
+
+  afirmar(
+    propriedades.getProperty(
+      "SINCRONIZACAO_ESCRITA_HABILITADA"
+    ) === "false",
+    "Escrita inicialmente bloqueada."
+  );
+
+  afirmar(
+    !propriedades.getProperty("PLANILHA_TESTE_ID"),
+    "Nenhum identificador TEST configurado."
+  );
+
+  const idEsperado = propriedades.getProperty(
+    "PLANILHA_PRODUCAO_ID"
+  );
+
+  afirmar(
+    typeof idEsperado === "string" &&
+    idEsperado.trim().length > 0,
+    "Identificador de produção configurado."
+  );
+
+  // ======================================
+  // VALIDAR PLANILHA
+  // ======================================
+
+  const planilha =
+    obterPlanilhaProducaoSegura();
+
+  afirmar(
+    planilha.getId() === idEsperado,
+    "Planilha de produção autorizada."
+  );
+
+  afirmar(
+    planilha.getName() !==
+      "Arco Educação - Ambiente de Testes de Sincronização",
+    "Planilha TEST descartada."
+  );
+
+  Logger.log(
+    "PLANILHA: " + planilha.getName()
+  );
+
+  // ======================================
+  // VALIDAR ABAS OBRIGATÓRIAS
+  // ======================================
+
+  CONFIG_AMBIENTE_PRODUCAO
+    .abasObrigatorias
+    .forEach(nome => {
+
+      afirmar(
+        planilha.getSheetByName(nome) !== null,
+        "Aba encontrada: " + nome
+      );
+    });
+
+  // ======================================
+  // VALIDAR MOTOR ATUAL
+  // ======================================
+
+  afirmar(
+    CONFIG_SINCRONIZACAO.versao === "1.1",
+    "Motor de produção V1.1 identificado."
+  );
+
+  // ======================================
+  // VALIDAR BLOQUEIO DE ESCRITA
+  // ======================================
+
+  let bloqueioConfirmado = false;
+
+  try {
+
+    validarEscritaAmbienteProducao();
+
+  } catch (erro) {
+
+    bloqueioConfirmado =
+      erro.message ===
+      "Escrita bloqueada no ambiente PRODUCAO.";
+  }
+
+  afirmar(
+    bloqueioConfirmado,
+    "Tentativa de autorização de escrita rejeitada."
+  );
+
+  afirmar(
+    propriedades.getProperty(
+      "SINCRONIZACAO_ESCRITA_HABILITADA"
+    ) === "false",
+    "Proteção de escrita permanece ativa."
+  );
+
+  Logger.log("==============================");
+
+  Logger.log(
+    "RESULTADO: " + aprovados + "/13"
+  );
+
+  Logger.log(
+    "TESTE DE SEGURANÇA CONCLUÍDO SEM ESCRITA!"
+  );
+}

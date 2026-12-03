@@ -1,0 +1,889 @@
+
+const CONFIG_SINCRONIZACAO = Object.freeze({
+  versao: "1.2",
+  fontes: ["Metabase", "Simulacao"],
+  abaPrincipal: "Dados_Renovacoes",
+  abaStaging: "Staging_Metabase",
+  abaHistorico: "Historico_Sincronizacao",
+  abaBackup: "Backup_Renovacoes",
+
+  regioes: [
+    "Centro-Oeste",
+    "Nordeste",
+    "Norte",
+    "Sudeste",
+    "Sul"
+  ],
+
+  cabecalhos: {
+    principal: [
+      "regiao",
+      "meta_total",
+      "realizado_total",
+      "atingimento_pct"
+    ],
+
+    staging: [
+      "regiao",
+      "meta",
+      "realizado",
+      "atingimento",
+      "gap",
+      "pendente",
+      "excedente",
+      "data_extracao",
+      "fonte",
+      "id_sincronizacao"
+    ],
+
+    historico: [
+      "id_sincronizacao",
+      "data_inicio",
+      "data_fim",
+      "status",
+      "modo",
+      "fonte",
+      "registros_extraidos",
+      "registros_atualizados",
+      "meta_total",
+      "realizado_total",
+      "duracao_ms",
+      "mensagem"
+    ],
+
+    backup: [
+      "id_sincronizacao",
+      "data_backup",
+      "regiao",
+      "meta",
+      "realizado",
+      "atingimento_pct"
+    ]
+  }
+});
+
+// ========================================
+// VALIDAR ESTRUTURA DAS ABAS
+// ========================================
+
+function obterAbaSincronizacao(nome, cabecalhos) {
+  const planilha =
+    obterPlanilhaProducaoSegura();
+
+  const aba = planilha.getSheetByName(nome);
+
+  if (!aba) {
+    throw new Error("Aba não encontrada: " + nome);
+  }
+
+  if (cabecalhos) {
+    const encontrados = aba
+      .getRange(1, 1, 1, cabecalhos.length)
+      .getValues()[0];
+
+    const validos = cabecalhos.every(
+      (campo, indice) =>
+        String(encontrados[indice]).trim() === campo
+    );
+
+    if (!validos) {
+      throw new Error(
+        "Cabeçalhos inválidos na aba " + nome +
+        ". Esperados: " +
+        JSON.stringify(cabecalhos) +
+        ". Encontrados: " +
+        JSON.stringify(encontrados)
+      );
+    }
+  }
+
+  return aba;
+}
+
+function verificarEstruturaSincronizacao() {
+  const config = CONFIG_SINCRONIZACAO;
+
+  return {
+    principal: obterAbaSincronizacao(
+      config.abaPrincipal
+    ),
+
+    staging: obterAbaSincronizacao(
+      config.abaStaging,
+      config.cabecalhos.staging
+    ),
+
+    historico: obterAbaSincronizacao(
+      config.abaHistorico,
+      config.cabecalhos.historico
+    ),
+
+    backup: obterAbaSincronizacao(
+      config.abaBackup,
+      config.cabecalhos.backup
+    )
+  };
+}
+
+// ========================================
+// VALIDAR REGISTROS RECEBIDOS
+// ========================================
+
+function validarRegistrosSincronizacao(registros) {
+  const regioes = CONFIG_SINCRONIZACAO.regioes;
+
+  if (!Array.isArray(registros)) {
+    throw new Error("Registros devem ser um array.");
+  }
+
+  if (registros.length !== regioes.length) {
+    throw new Error(
+      "Esperados exatamente " +
+      regioes.length +
+      " registros."
+    );
+  }
+
+  const encontrados = new Set();
+
+  const resultado = registros.map(registro => {
+
+    if (
+      !registro ||
+      typeof registro.regiao !== "string"
+    ) {
+      throw new Error("Registro ou região inválida.");
+    }
+
+    const chave = normalizarRegiaoPerformance(
+      registro.regiao
+    );
+
+    const regiao = regioes.find(
+      nome =>
+        normalizarRegiaoPerformance(nome) === chave
+    );
+
+    if (!regiao) {
+      throw new Error("Região não autorizada.");
+    }
+
+    if (encontrados.has(chave)) {
+      throw new Error(
+        "Região duplicada: " + regiao
+      );
+    }
+
+    encontrados.add(chave);
+
+    const meta = registro.meta;
+    const realizado = registro.realizado;
+
+    if (
+      !Number.isSafeInteger(meta) ||
+      meta <= 0
+    ) {
+      throw new Error(
+        "Meta inválida: " + regiao
+      );
+    }
+
+    if (
+      !Number.isSafeInteger(realizado) ||
+      realizado < 0
+    ) {
+      throw new Error(
+        "Realizado inválido: " + regiao
+      );
+    }
+
+    const gap = meta - realizado;
+
+    return {
+      regiao: regiao,
+      meta: meta,
+      realizado: realizado,
+
+      atingimento: arredondarPerformance(
+        (realizado / meta) * 100
+      ),
+
+      gap: gap,
+      pendente: Math.max(0, gap),
+      excedente: Math.max(0, -gap)
+    };
+  });
+
+  const metaTotal = resultado.reduce(
+    (total, r) => total + r.meta,
+    0
+  );
+
+  const realizadoTotal = resultado.reduce(
+    (total, r) => total + r.realizado,
+    0
+  );
+
+  if (
+    !Number.isSafeInteger(metaTotal) ||
+    !Number.isSafeInteger(realizadoTotal)
+  ) {
+    throw new Error(
+      "Totais fora do limite numérico."
+    );
+  }
+
+  return resultado.sort(
+    (a, b) => a.regiao.localeCompare(b.regiao)
+  );
+}
+
+// ========================================
+// COMPARAR REGISTROS
+// ========================================
+
+function compararRegistrosSincronizacao(
+  atuais,
+  novos
+) {
+  const baseAtual =
+    validarRegistrosSincronizacao(atuais);
+
+  const baseNova =
+    validarRegistrosSincronizacao(novos);
+
+  return baseNova.map(novo => {
+
+    const anterior = baseAtual.find(
+      r => r.regiao === novo.regiao
+    );
+
+    return {
+      regiao: novo.regiao,
+
+      metaAnterior: anterior.meta,
+      metaNova: novo.meta,
+
+      realizadoAnterior: anterior.realizado,
+      realizadoNovo: novo.realizado,
+
+      diferencaMeta:
+        novo.meta - anterior.meta,
+
+      diferencaRealizado:
+        novo.realizado - anterior.realizado,
+
+      alterado:
+        anterior.meta !== novo.meta ||
+        anterior.realizado !== novo.realizado
+    };
+  });
+}
+
+// ========================================
+// GRAVAR STAGING
+// ========================================
+
+function gravarStagingSincronizacao(
+  aba,
+  registros,
+  id,
+  dataExtracao,
+  fonte
+) {
+  const linhas = registros.map(r => [
+    r.regiao,
+    r.meta,
+    r.realizado,
+    r.atingimento,
+    r.gap,
+    r.pendente,
+    r.excedente,
+    dataExtracao,
+    fonte,
+    id
+  ]);
+
+  const ultimaLinha = aba.getLastRow();
+
+  if (ultimaLinha > 1) {
+    aba.getRange(
+      2,
+      1,
+      ultimaLinha - 1,
+      10
+    ).clearContent();
+  }
+
+  aba.getRange(
+    2,
+    1,
+    linhas.length,
+    10
+  ).setValues(linhas);
+}
+
+// ========================================
+// GRAVAR BACKUP
+// ========================================
+
+function gravarBackupSincronizacao(aba, valoresOriginais, id) {
+  if (!Array.isArray(valoresOriginais) ||
+      valoresOriginais.length !== CONFIG_SINCRONIZACAO.regioes.length ||
+      valoresOriginais.some(linha => !Array.isArray(linha) || linha.length !== 4)) {
+    throw new Error("Snapshot de backup inválido.");
+  }
+  const data = new Date().toISOString();
+  const linhas = valoresOriginais.map(linha => [id, data, ...linha]);
+  const intervalo = aba.getRange(aba.getLastRow() + 1, 1, linhas.length, 6);
+  aba.getRange(intervalo.getRow(), 2, linhas.length, 1).setNumberFormat("@");
+  intervalo.setValues(linhas);
+  SpreadsheetApp.flush();
+  if (JSON.stringify(intervalo.getValues()) !== JSON.stringify(linhas)) {
+    throw new Error("Falha na verificação do backup persistente.");
+  }
+}
+
+// ========================================
+// VALIDAR ÁREA DE ESCRITA
+// CABEÇALHOS CORRIGIDOS
+// ========================================
+
+function obterAreaPrincipalSincronizacao(aba) {
+
+  const quantidade =
+    CONFIG_SINCRONIZACAO.regioes.length;
+
+  if (aba.getLastRow() !== quantidade + 1) {
+    throw new Error(
+      "A base principal deve possuir cinco linhas de dados."
+    );
+  }
+
+  const cabecalhos = aba
+    .getRange(1, 1, 1, 4)
+    .getValues()[0]
+    .map(normalizarRegiaoPerformance);
+
+  const esperados =
+    CONFIG_SINCRONIZACAO.cabecalhos.principal;
+
+  const cabecalhosValidos = esperados.every(
+    (campo, indice) =>
+      cabecalhos[indice] === campo
+  );
+
+  if (!cabecalhosValidos) {
+    throw new Error(
+      "Cabeçalhos inesperados na base principal. " +
+      "Esperados: " +
+      JSON.stringify(esperados) +
+      ". Encontrados: " +
+      JSON.stringify(cabecalhos)
+    );
+  }
+
+  // Área A2:D6: inclui o atingimento calculado.
+
+  const intervalo = aba.getRange(
+    2,
+    1,
+    quantidade,
+    4
+  );
+
+  const possuiFormulas = intervalo
+    .getFormulas()
+    .some(linha =>
+      linha.some(formula => formula !== "")
+    );
+
+  if (possuiFormulas) {
+    throw new Error(
+      "A área de escrita contém fórmulas."
+    );
+  }
+
+  return intervalo;
+}
+
+// ========================================
+// REGISTRAR HISTÓRICO
+// ========================================
+
+function registrarHistoricoSincronizacao(
+  aba,
+  relatorio
+) {
+  aba.appendRow([
+    relatorio.idSincronizacao,
+    relatorio.dataInicio,
+    relatorio.dataFim,
+    relatorio.status,
+    relatorio.modo,
+    relatorio.fonte,
+    relatorio.registrosExtraidos,
+    relatorio.registrosAtualizados,
+    relatorio.metaTotal,
+    relatorio.realizadoTotal,
+    relatorio.duracaoMs,
+    relatorio.mensagem
+  ]);
+}
+
+// ========================================
+// EXECUTAR SINCRONIZAÇÃO
+// ========================================
+
+function executarSincronizacaoPerformance(
+  solicitacao
+) {
+  const inicio = new Date();
+  const id = Utilities.getUuid();
+
+  const relatorio = {
+    sucesso: false,
+    versao: CONFIG_SINCRONIZACAO.versao,
+    idSincronizacao: id,
+    dataInicio: inicio.toISOString(),
+    dataFim: null,
+    status: "REJEITADO",
+    modo: "invalido",
+    fonte: "Invalida",
+    registrosExtraidos: 0,
+    registrosAtualizados: 0,
+    metaTotal: 0,
+    realizadoTotal: 0,
+    duracaoMs: 0,
+    alteracoes: [],
+    mensagem: ""
+  };
+
+  const lock = LockService.getScriptLock();
+
+  let abas = null;
+  let intervalo = null;
+  let valoresOriginais = null;
+  let escritaIniciada = false;
+
+  if (!lock.tryLock(10000)) {
+    return {
+      sucesso: false,
+      status: "ERRO",
+      mensagem:
+        "Outra sincronização está em andamento."
+    };
+  }
+
+  try {
+
+    abas = verificarEstruturaSincronizacao();
+
+    const modo =
+      solicitacao && solicitacao.modo;
+
+    if (
+      modo !== "simular" &&
+      modo !== "executar"
+    ) {
+      throw new Error(
+        "Modo de sincronização inválido."
+      );
+    }
+
+    relatorio.modo = modo;
+    const fonte = solicitacao.fonte;
+    if (!CONFIG_SINCRONIZACAO.fontes.includes(fonte)) {
+      throw new Error("Fonte de dados inválida ou ausente.");
+    }
+    relatorio.fonte = fonte;
+    if (modo === "executar" && fonte !== "Metabase") {
+      throw new Error("Execução de dados simulados proibida.");
+    }
+
+    const novos =
+      validarRegistrosSincronizacao(
+        solicitacao.registros
+      );
+
+    relatorio.registrosExtraidos =
+      novos.length;
+
+    relatorio.metaTotal = novos.reduce(
+      (total, r) => total + r.meta,
+      0
+    );
+
+    relatorio.realizadoTotal = novos.reduce(
+      (total, r) => total + r.realizado,
+      0
+    );
+
+    const dataRecebida =
+      solicitacao.dataExtracao;
+
+    if (
+      typeof dataRecebida !== "string" ||
+      !Number.isFinite(Date.parse(dataRecebida))
+    ) {
+      throw new Error(
+        "Data de extração inválida."
+      );
+    }
+
+    const dataExtracao =
+      new Date(dataRecebida).toISOString();
+
+    intervalo =
+      obterAreaPrincipalSincronizacao(
+        abas.principal
+      );
+
+    valoresOriginais = intervalo.getValues();
+
+    const atuais =
+      validarRegistrosSincronizacao(
+        valoresOriginais.map(linha => ({
+          regiao: linha[0],
+          meta: linha[1],
+          realizado: linha[2]
+        }))
+      );
+
+    const comparacoes =
+      compararRegistrosSincronizacao(
+        atuais,
+        novos
+      );
+
+    const alteracoes = comparacoes.map(r => {
+      const linha = valoresOriginais.find(l =>
+        normalizarRegiaoPerformance(l[0]) ===
+        normalizarRegiaoPerformance(r.regiao));
+      const novo = novos.find(n => n.regiao === r.regiao);
+      const percentualAlterado = linha[3] !== novo.atingimento;
+      return { ...r, percentualAlterado,
+        alterado: r.alterado || percentualAlterado };
+    }).filter(r => r.alterado);
+
+    relatorio.alteracoes = alteracoes;
+    relatorio.status = "ERRO";
+
+    gravarStagingSincronizacao(
+      abas.staging,
+      novos,
+      id,
+      dataExtracao,
+      fonte
+    );
+
+    // ====================================
+    // SIMULAÇÃO
+    // ====================================
+
+    if (modo === "simular") {
+
+      relatorio.sucesso = true;
+      relatorio.status = "SIMULADO";
+
+      relatorio.mensagem =
+        alteracoes.length +
+        " regiões seriam atualizadas.";
+
+    // ====================================
+    // DADOS IDÊNTICOS
+    // ====================================
+
+    } else if (alteracoes.length === 0) {
+
+      relatorio.sucesso = true;
+      relatorio.status = "SEM_ALTERACOES";
+
+      relatorio.mensagem =
+        "A base principal já possui os mesmos valores.";
+
+    // ====================================
+    // ATUALIZAÇÃO EFETIVA
+    // ====================================
+
+    } else {
+
+      const escritaHabilitada =
+        PropertiesService
+          .getScriptProperties()
+          .getProperty(
+            "SINCRONIZACAO_ESCRITA_HABILITADA"
+          );
+
+      if (escritaHabilitada !== "true") {
+
+        relatorio.status = "REJEITADO";
+
+        throw new Error(
+          "Escrita bloqueada no ambiente PRODUCAO."
+        );
+      }
+
+      validarEscritaAmbienteProducao();
+
+      gravarBackupSincronizacao(
+        abas.backup,
+        valoresOriginais,
+        id
+      );
+
+      // Preservar a ordem original das regiões.
+
+      const linhas = valoresOriginais.map(
+        linha => {
+
+          const chave =
+            normalizarRegiaoPerformance(
+              linha[0]
+            );
+
+          const novo = novos.find(
+            r =>
+              normalizarRegiaoPerformance(
+                r.regiao
+              ) === chave
+          );
+
+          return [
+            linha[0],
+            novo.meta,
+            novo.realizado,
+            novo.atingimento
+          ];
+        }
+      );
+
+      // Detectar alterações concorrentes.
+
+      if (
+        JSON.stringify(intervalo.getValues()) !==
+        JSON.stringify(valoresOriginais)
+      ) {
+        throw new Error(
+          "A base foi alterada durante a sincronização."
+        );
+      }
+
+      validarEscritaAmbienteProducao();
+
+      escritaIniciada = true;
+
+      intervalo.setValues(linhas);
+
+      SpreadsheetApp.flush();
+
+      // Validar os dados após a atualização.
+
+      const registrosAtualizados =
+        validarRegistrosSincronizacao(
+          intervalo.getValues().map(linha => ({
+            regiao: linha[0], meta: linha[1], realizado: linha[2]
+          }))
+        );
+
+      const divergencias =
+        compararRegistrosSincronizacao(
+          registrosAtualizados,
+          novos
+        ).filter(r => r.alterado);
+
+      if (divergencias.length > 0 ||
+          JSON.stringify(intervalo.getValues()) !== JSON.stringify(linhas)) {
+        throw new Error(
+          "Falha na validação após a atualização."
+        );
+      }
+
+      relatorio.sucesso = true;
+      relatorio.status = "SUCESSO";
+
+      relatorio.registrosAtualizados =
+        alteracoes.length;
+
+      relatorio.mensagem =
+        "Sincronização concluída e validada.";
+    }
+
+  } catch (erro) {
+
+    relatorio.sucesso = false;
+    relatorio.mensagem = erro.message;
+
+    // ====================================
+    // ROLLBACK
+    // ====================================
+
+    if (
+      escritaIniciada &&
+      intervalo &&
+      valoresOriginais
+    ) {
+
+      try {
+
+        intervalo.setValues(valoresOriginais);
+
+        SpreadsheetApp.flush();
+
+        const restaurado =
+          JSON.stringify(intervalo.getValues()) ===
+          JSON.stringify(valoresOriginais);
+
+        if (!restaurado) {
+          throw new Error(
+            "Restauração não confirmada."
+          );
+        }
+
+        relatorio.status = "ERRO";
+        relatorio.registrosAtualizados = 0;
+
+        relatorio.mensagem +=
+          " Rollback confirmado.";
+
+      } catch (erroRollback) {
+
+        relatorio.status = "ERRO";
+        relatorio.registrosAtualizados = null;
+
+        relatorio.mensagem +=
+          " ATENÇÃO: rollback não confirmado.";
+
+        Logger.log(erroRollback.message);
+        try {
+          bloquearEscritaProducao();
+          relatorio.mensagem += " Escrita bloqueada por segurança.";
+        } catch (erroBloqueio) {
+          relatorio.mensagem += " ATENÇÃO: bloqueio de escrita não confirmado.";
+          Logger.log(erroBloqueio.message);
+        }
+      }
+    }
+
+  } finally {
+
+    relatorio.dataFim =
+      new Date().toISOString();
+
+    relatorio.duracaoMs =
+      Date.now() - inicio.getTime();
+
+    try {
+
+      if (abas && abas.historico) {
+
+        registrarHistoricoSincronizacao(
+          abas.historico,
+          relatorio
+        );
+
+        SpreadsheetApp.flush();
+
+        relatorio.historicoRegistrado = true;
+
+      } else {
+
+        relatorio.historicoRegistrado = false;
+      }
+
+    } catch (erroHistorico) {
+
+      relatorio.historicoRegistrado = false;
+
+      relatorio.mensagem +=
+        " Falha ao registrar o histórico.";
+
+      Logger.log(erroHistorico.message);
+
+    } finally {
+
+      lock.releaseLock();
+    }
+  }
+
+  return relatorio;
+}
+
+// ========================================
+// CONSULTAR HISTÓRICO
+// ========================================
+
+function consultarHistoricoSincronizacao(limite) {
+
+  const config = CONFIG_SINCRONIZACAO;
+
+  const aba = obterAbaSincronizacao(
+    config.abaHistorico,
+    config.cabecalhos.historico
+  );
+
+  const quantidade = Math.min(
+    50,
+    Math.max(
+      1,
+      Number.isSafeInteger(limite)
+        ? limite
+        : 10
+    )
+  );
+
+  const ultimaLinha = aba.getLastRow();
+
+  if (ultimaLinha <= 1) {
+    return [];
+  }
+
+  const total = Math.min(
+    quantidade,
+    ultimaLinha - 1
+  );
+
+  const linhas = aba.getRange(
+    ultimaLinha - total + 1,
+    1,
+    total,
+    config.cabecalhos.historico.length
+  ).getValues();
+
+  return linhas.reverse().map(linha => {
+
+    const registro = {};
+
+    config.cabecalhos.historico.forEach(
+      (campo, indice) => {
+        registro[campo] = linha[indice];
+      }
+    );
+
+    return registro;
+  });
+}
+
+// ========================================
+// CONSULTAR STATUS
+// ========================================
+
+function consultarStatusSincronizacao() {
+
+  const historico =
+    consultarHistoricoSincronizacao(1);
+
+  return {
+    sucesso: true,
+    versao: CONFIG_SINCRONIZACAO.versao,
+
+    escritaHabilitada:
+      PropertiesService
+        .getScriptProperties()
+        .getProperty(
+          "SINCRONIZACAO_ESCRITA_HABILITADA"
+        ) === "true",
+
+    ultimaExecucao: historico[0] || null
+  };
+}
