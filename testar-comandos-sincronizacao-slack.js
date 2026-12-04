@@ -4,6 +4,7 @@ const {
   identificarModalidade,
   identificarComandoRelatorio,
   identificarComandoSincronizacao,
+  identificarComandoAlertas,
   formatarStatusSincronizacao,
   formatarHistoricoSincronizacao
 } = require("./server");
@@ -54,6 +55,31 @@ assert.deepEqual(
 );
 
 assert.deepEqual(
+  identificarComandoAlertas("status"),
+  { acao: "status" }
+);
+
+assert.deepEqual(
+  identificarComandoAlertas("verificar"),
+  { acao: "verificar" }
+);
+
+assert.deepEqual(
+  identificarComandoAlertas("enviar"),
+  { acao: "enviar" }
+);
+
+assert.deepEqual(
+  identificarComandoAlertas("histórico"),
+  { acao: "historico", limite: 10 }
+);
+
+assert.deepEqual(
+  identificarComandoAlertas("historico 50"),
+  { acao: "historico", limite: 50 }
+);
+
+assert.deepEqual(
   identificarComandoSincronizacao("historico 50"),
   { acao: "historico", limite: 50 }
 );
@@ -69,6 +95,19 @@ for (const comando of [
     identificarComandoSincronizacao(comando).acao,
     "invalido",
     `Comando deveria ser rejeitado: ${comando}`
+  );
+}
+
+for (const comando of [
+  "historico 0",
+  "historico 51",
+  "historico ontem",
+  "enviar agora"
+]) {
+  assert.equal(
+    identificarComandoAlertas(comando).acao,
+    "invalido",
+    `Comando de alerta deveria ser rejeitado: ${comando}`
   );
 }
 

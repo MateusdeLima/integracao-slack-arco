@@ -63,6 +63,11 @@ const {
   publicarRelatorioAppsScript
 } = require("./relatorios");
 
+const {
+  gerarAlertasPerformance,
+  publicarAlertasAppsScript
+} = require("./alertas");
+
 // ========================================
 // CONFIGURAÇÕES DO SERVIDOR
 // ========================================
@@ -80,6 +85,13 @@ const CONFIG_AGENDAMENTO_RELATORIO = Object.freeze({
   habilitado: false,
   fusoHorario: "America/Sao_Paulo",
   intervaloMs: 60 * 1000
+});
+
+const CONFIG_AGENDAMENTO_ALERTAS = Object.freeze({
+  habilitado: false,
+  fusoHorario: "America/Sao_Paulo",
+  intervaloMs: 60 * 1000,
+  janelaMinutos: 2
 });
 
 const PORT = Number(
@@ -700,6 +712,186 @@ function gerarAjudaSincronizacao() {
     "`/sincronizacao historico [limite]` — consulta até 50 registros (padrão: 10).",
     "Agendamento automático de simulações: desativado por padrão.",
     "A escrita de produção não é disponibilizada por estes comandos."
+  ].join("\n");
+}
+
+function identificarComandoAlertas(texto) {
+  const partes = normalizarTexto(texto)
+    .split(" ")
+    .filter(Boolean);
+
+  if (
+    partes.length === 0 ||
+    partes[0] === "ajuda" ||
+    partes[0] === "help"
+  ) {
+    return { acao: "ajuda" };
+  }
+
+  if (
+    ["status", "verificar", "enviar"].includes(partes[0]) &&
+    partes.length === 1
+  ) {
+    return { acao: partes[0] };
+  }
+
+  if (
+    partes[0] === "historico" &&
+    partes.length <= 2
+  ) {
+    if (partes.length === 1) {
+      return { acao: "historico", limite: 10 };
+    }
+
+    if (/^\d+$/.test(partes[1])) {
+      const limite = Number(partes[1]);
+      if (
+        Number.isSafeInteger(limite) &&
+        limite >= 1 &&
+        limite <= 50
+      ) {
+        return { acao: "historico", limite };
+      }
+    }
+  }
+
+  return { acao: "invalido" };
+}
+
+function gerarAjudaAlertas() {
+  return [
+    "*Alertas proativos de performance*",
+    "`/alertas status` — consulta indicadores e alertas ativos.",
+    "`/alertas verificar` — identifica e registra alertas sem notificar.",
+    "`/alertas enviar` — verifica e distribui alertas pendentes aos destinos configurados.",
+    "`/alertas historico [limite]` — consulta até 50 registros (padrão: 10).",
+    "`/alertas ajuda` — mostra estes comandos.",
+    "O monitoramento automático de hora em hora está desativado."
+  ].join("\n");
+}
+
+function formatarStatusAlertas(resultado) {
+  const ativos = resultado.alertas || [];
+  const prioridades = resultado.prioridades || [];
+  return [
+    "🔎 *STATUS DOS ALERTAS PROATIVOS*",
+    `Alertas ativos: ${resultado.totalAtivos || 0}`,
+    `Críticos: ${resultado.totalCriticos || 0}`,
+    `Muito críticos: ${resultado.totalMuitoCriticos || 0}`,
+    `Pendentes de distribuição: ${resultado.pendentesDistribuicao || 0}`,
+    "",
+    ...(ativos.length
+      ? ativos.map(alerta =>
+          `• ${escaparSlack(alerta.classificacao)} — ` +
+          `${escaparSlack(alerta.indicador)}: ` +
+          `${formatarPercentual(alerta.valorAtual)} ` +
+          `${alerta.regiao ? `(${escaparSlack(alerta.regiao)})` : ""}`
+        )
+      : ["Nenhuma condição crítica identificada."]),
+    "",
+    "*Prioridades por pendências*",
+    ...(prioridades.length
+      ? prioridades.map((item, indice) =>
+          `${indice + 1}. ${escaparSlack(item.regiao)} — ` +
+          `${formatarNumero(item.pendente)} pendentes`
+        )
+      : ["Nenhuma prioridade calculada."]),
+    `Concentração das prioridades: ${formatarPercentual(resultado.concentracao || 0)}`,
+    `Fonte: ${escaparSlack(resultado.fonte || "PostgreSQL via Metabase")}`,
+    `Verificado em: ${escaparSlack(resultado.dataVerificacao || "-")}`
+  ].join("\n");
+}
+
+function formatarResultadoVerificacaoAlertas(resultado) {
+  const alertas = resultado.alertas || [];
+  return [
+    resultado.totalAtivos
+      ? `🔎 Verificação concluída: ${resultado.totalAtivos} alerta(s) ativo(s).`
+      : "✅ Verificação concluída: nenhum alerta crítico ou muito crítico.",
+    `Novos registros: ${resultado.novosRegistros || 0}.`,
+    `Pendentes de distribuição: ${resultado.pendentesDistribuicao || 0}.`,
+    ...(alertas.length
+      ? [
+          "",
+          ...alertas.map(alerta =>
+            `• ${escaparSlack(alerta.classificacao)} — ` +
+            `${escaparSlack(alerta.indicador)} ` +
+            `${formatarPercentual(alerta.valorAtual)}` +
+            (alerta.regiao
+              ? ` (${escaparSlack(alerta.regiao)})`
+              : "")
+          )
+        ]
+      : [])
+  ].join("\n");
+}
+
+function formatarResultadoEnvioAlertas(resultado) {
+  if (resultado.sucesso === true && resultado.totalAtivos === 0) {
+    return "✅ Nenhum alerta crítico ou muito crítico para distribuir.";
+  }
+  if (!Number.isSafeInteger(resultado.totalAtivos)) {
+    return [
+      "⚠️ Não foi possível confirmar a distribuição de alertas.",
+      escaparSlack(resultado.erro || "Falha no Apps Script.")
+    ].join("\n");
+  }
+
+  const envios = resultado.envios || {};
+  const canal = envio => {
+    if (envio?.erro) {
+      return envio.erro;
+    }
+    if (envio?.ignorado) {
+      return "já entregue ou sem pendências";
+    }
+    if (envio?.sucesso) {
+      return "enviado";
+    }
+    return envio?.erro || "não confirmado";
+  };
+
+  return [
+    resultado.sucesso
+      ? "✅ Verificação e distribuição concluídas."
+      : "⚠️ Verificação concluída com falha ou entrega não confirmada.",
+    `Alertas ativos: ${resultado.totalAtivos}.`,
+    `Slack configurado: ${canal(envios.slack)}.`,
+    `E-mail autorizado: ${canal(envios.email)}.`,
+    "Entregas já confirmadas não são reenviadas."
+  ].join("\n");
+}
+
+function formatarHistoricoAlertas(historico) {
+  if (!Array.isArray(historico) || historico.length === 0) {
+    return "Nenhum registro de alerta encontrado.";
+  }
+
+  return [
+    "📚 *HISTÓRICO DE ALERTAS*",
+    "",
+    ...historico.flatMap(item => [
+      `• ${escaparSlack(item.classificacao || "-")} — ` +
+      `${escaparSlack(item.indicador || "-")}` +
+      (item.regiao ? ` (${escaparSlack(item.regiao)})` : ""),
+      `Valor: ${formatarPercentual(Number(item.valorAtual) || 0)}; ` +
+      `limite: ${formatarPercentual(Number(item.limite) || 0)}.`,
+      `Situação: ${escaparSlack(item.situacao || "-")} | ` +
+      `Entrega: ${escaparSlack(item.estado || "-")} | ` +
+      `Slack: ${escaparSlack(item.slack || "-")} | ` +
+      `E-mail: ${escaparSlack(item.email || "-")}`,
+      `Registrado em: ${escaparSlack(item.registradoEm || "-")}`,
+      ...(item.falhaSlack || item.falhaEmail
+        ? [
+            `Falhas registradas: ${escaparSlack(
+              [item.falhaSlack, item.falhaEmail]
+                .filter(Boolean)
+                .join("; ")
+            )}`
+          ]
+        : []),
+      ""
+    ])
   ].join("\n");
 }
 
@@ -1414,6 +1606,125 @@ slackApp.command(
 );
 
 // ========================================
+// COMANDOS DE ALERTAS PROATIVOS NO SLACK
+// ========================================
+
+slackApp.command(
+  "/alertas",
+  async ({ command, ack, respond }) => {
+    await ack();
+
+    const solicitacao =
+      identificarComandoAlertas(command.text);
+
+    if (solicitacao.acao === "ajuda") {
+      await respond({
+        response_type: "ephemeral",
+        text: gerarAjudaAlertas()
+      });
+      return;
+    }
+
+    if (solicitacao.acao === "invalido") {
+      await respond({
+        response_type: "ephemeral",
+        text:
+          "Comando inválido.\n\n" +
+          gerarAjudaAlertas()
+      });
+      return;
+    }
+
+    let processamentoEnviado = false;
+    try {
+      const mensagensProcessamento = {
+        status: "Consultando os indicadores e alertas atuais...",
+        verificar:
+          "Verificando os indicadores e registrando alertas elegíveis, sem enviar notificações...",
+        enviar:
+          "Verificando os indicadores e distribuindo alertas pendentes...",
+        historico: "Consultando o histórico recente de alertas..."
+      };
+
+      await respond({
+        response_type: "ephemeral",
+        text: mensagensProcessamento[solicitacao.acao]
+      });
+      processamentoEnviado = true;
+
+      let resultado;
+      let mensagem;
+      if (solicitacao.acao === "historico") {
+        resultado = await publicarAlertasAppsScript(
+          "historico",
+          null,
+          { limite: solicitacao.limite }
+        );
+        if (resultado.sucesso !== true) {
+          throw new Error(
+            resultado.erro || "Histórico não confirmado."
+          );
+        }
+        mensagem = formatarHistoricoAlertas(
+          resultado.historico
+        );
+      } else {
+        const alertas = await gerarAlertasPerformance();
+        resultado = await publicarAlertasAppsScript(
+          solicitacao.acao,
+          alertas
+        );
+
+        if (
+          solicitacao.acao !== "enviar" &&
+          resultado.sucesso !== true
+        ) {
+          throw new Error(
+            resultado.erro ||
+            "A consulta de alertas não foi confirmada."
+          );
+        }
+
+        if (solicitacao.acao === "status") {
+          mensagem = formatarStatusAlertas(resultado);
+        } else if (solicitacao.acao === "verificar") {
+          mensagem =
+            formatarResultadoVerificacaoAlertas(resultado);
+        } else {
+          mensagem = formatarResultadoEnvioAlertas(resultado);
+        }
+      }
+
+      await respond({
+        response_type: "ephemeral",
+        replace_original: processamentoEnviado,
+        text: mensagem
+      });
+    } catch (erro) {
+      console.error(
+        "ERRO NO COMANDO DE ALERTAS:",
+        erro.message
+      );
+      try {
+        await respond({
+          response_type: "ephemeral",
+          replace_original: processamentoEnviado,
+          text:
+            "❌ Não foi possível confirmar os alertas. " +
+            "Confira a disponibilidade do Metabase e do Apps Script. " +
+            "Não haverá repetição automática desta solicitação."
+        });
+      } catch (erroSlack) {
+        console.error(
+          "ERRO AO RESPONDER ALERTAS NO SLACK:",
+          erroSlack.message
+        );
+      }
+    }
+  }
+);
+
+// ========================================
 // COMANDOS DE SINCRONIZAÇÃO DO SLACK
 // ========================================
 
@@ -1882,6 +2193,113 @@ async function iniciarAgendamentoRelatorios() {
   verificarHorario();
 }
 
+function obterHorarioLocalAlertas(agora = new Date()) {
+  const partes = new Intl.DateTimeFormat("en-US", {
+    timeZone: CONFIG_AGENDAMENTO_ALERTAS.fusoHorario,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23"
+  }).formatToParts(agora);
+
+  const valores = Object.fromEntries(
+    partes.map(parte => [parte.type, parte.value])
+  );
+  return {
+    hora: Number(valores.hour),
+    minuto: Number(valores.minute),
+    chave: `${valores.year}-${valores.month}-${valores.day}-${valores.hour}`
+  };
+}
+
+async function iniciarAgendamentoAlertas() {
+  if (!CONFIG_AGENDAMENTO_ALERTAS.habilitado) {
+    console.log("[ALERTAS] Agendamento horário desativado.");
+    return;
+  }
+
+  try {
+    const verificacao =
+      await publicarAlertasAppsScript(
+        "verificar_agendamento"
+      );
+    if (
+      verificacao.sucesso !== true ||
+      verificacao.agendamentoSeguro !== true
+    ) {
+      console.error(
+        "[ALERTAS] Agendamento não iniciado: " +
+        "há gatilho existente ou a verificação remota falhou."
+      );
+      return;
+    }
+  } catch (erro) {
+    console.error(
+      "[ALERTAS] Agendamento não iniciado; " +
+      "não foi possível verificar gatilhos existentes:",
+      erro.message
+    );
+    return;
+  }
+
+  let ultimaHoraExecutada = null;
+  let verificacaoEmAndamento = false;
+
+  const verificarHorario = async () => {
+    try {
+      const horario = obterHorarioLocalAlertas();
+      const horarioElegivel =
+        horario.minuto <=
+        CONFIG_AGENDAMENTO_ALERTAS.janelaMinutos;
+
+      if (
+        horarioElegivel &&
+        horario.chave !== ultimaHoraExecutada &&
+        !verificacaoEmAndamento
+      ) {
+        ultimaHoraExecutada = horario.chave;
+        verificacaoEmAndamento = true;
+        const alertas = await gerarAlertasPerformance();
+        const resultado =
+          await publicarAlertasAppsScript(
+            "monitorar",
+            alertas
+          );
+        if (resultado.sucesso !== true) {
+          throw new Error(
+            resultado.erro ||
+            "Verificação horária não confirmada."
+          );
+        }
+        console.log(
+          "[ALERTAS] Monitoramento horário concluído; " +
+          `${resultado.totalAtivos || 0} alerta(s) ativo(s).`
+        );
+      }
+    } catch (erro) {
+      console.error(
+        "[ALERTAS] Falha no monitoramento desta hora; " +
+        "não haverá repetição automática nesta janela:",
+        erro.message
+      );
+    } finally {
+      verificacaoEmAndamento = false;
+      setTimeout(
+        verificarHorario,
+        CONFIG_AGENDAMENTO_ALERTAS.intervaloMs
+      );
+    }
+  };
+
+  console.log(
+    "[ALERTAS] Monitoramento ativo a cada hora " +
+    `(${CONFIG_AGENDAMENTO_ALERTAS.fusoHorario}).`
+  );
+  verificarHorario();
+}
+
 // ========================================
 // INICIAR SERVIDOR
 // ========================================
@@ -1963,6 +2381,7 @@ async function iniciarServidor() {
 
     iniciarAgendamentoSimulacao();
     iniciarAgendamentoRelatorios();
+    iniciarAgendamentoAlertas();
 
     servidor.on("error", erro => {
 
@@ -2003,14 +2422,16 @@ module.exports = {
   identificarComandoMetabase,
 
   identificarComandoRelatorio,
-
   identificarComandoSincronizacao,
-
+  identificarComandoAlertas,
   gerarMensagemAjuda,
-
   gerarAjudaRelatorio,
-
   gerarAjudaSincronizacao,
+  gerarAjudaAlertas,
+  formatarStatusAlertas,
+  formatarResultadoVerificacaoAlertas,
+  formatarResultadoEnvioAlertas,
+  formatarHistoricoAlertas,
 
   formatarStatusSincronizacao,
 

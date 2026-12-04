@@ -248,8 +248,30 @@ function gerarAlertasPerformance() {
     alertas = ss.insertSheet("Alertas_Performance");
   }
 
-  // Limpa os resultados anteriores.
-  alertas.clear();
+  const cabecalhoExistente = alertas.getLastColumn() > 0
+    ? alertas.getRange(
+        1,
+        1,
+        1,
+        alertas.getLastColumn()
+      ).getValues()[0].map(valor => String(valor || "").trim())
+    : [];
+
+  if (cabecalhoExistente.includes("Chave do alerta")) {
+    Logger.log(
+      "A aba contém histórico persistente de alertas; " +
+      "a rotina legada não irá limpá-la."
+    );
+    return;
+  }
+
+  // Mantém as colunas legadas e não apaga metadados adicionados à direita.
+  alertas.getRange(
+    1,
+    1,
+    alertas.getMaxRows(),
+    5
+  ).clearContent();
 
   const ultimaLinha = dados.getLastRow();
 
@@ -427,17 +449,22 @@ function gerarResumoExecutivo() {
   Logger.log(resumo);
 }
 
-function enviarRelatorioPerformance(conteudoRelatorio) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const aba = ss.getSheetByName("Resumo_Executivo");
+function enviarRelatorioPerformance(
+  conteudoRelatorio,
+  assuntoPersonalizado
+) {
+  let relatorio = conteudoRelatorio;
 
-  if (!aba) {
-    throw new Error("A aba Resumo_Executivo não existe.");
+  if (relatorio === undefined) {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const aba = ss.getSheetByName("Resumo_Executivo");
+
+    if (!aba) {
+      throw new Error("A aba Resumo_Executivo não existe.");
+    }
+
+    relatorio = aba.getRange("A1").getValue();
   }
-
-  const relatorio = conteudoRelatorio === undefined
-    ? aba.getRange("A1").getValue()
-    : conteudoRelatorio;
 
   if (!relatorio || !String(relatorio).trim()) {
     throw new Error("O relatório executivo está vazio.");
@@ -450,7 +477,8 @@ function enviarRelatorioPerformance(conteudoRelatorio) {
     throw new Error("Não foi possível identificar o e-mail.");
   }
 
-  const assunto = "Relatório de Performance - Renovações";
+  const assunto = assuntoPersonalizado ||
+    "Relatório de Performance - Renovações";
 
   const mensagem =
     "Olá,\n\n" +
@@ -495,6 +523,22 @@ function executarMonitoramentoDiario() {
       throw new Error(
         "Uma ou mais abas obrigatórias não foram encontradas."
       );
+    }
+
+    const cabecalhoAlertas = abaAlertas.getLastColumn() > 0
+      ? abaAlertas.getRange(
+          1,
+          1,
+          1,
+          abaAlertas.getLastColumn()
+        ).getValues()[0].map(valor => String(valor || "").trim())
+      : [];
+    if (cabecalhoAlertas.includes("Chave do alerta")) {
+      Logger.log(
+        "Monitoramento legado suspenso; o fluxo proativo " +
+        "controla a distribuição."
+      );
+      return;
     }
 
     Logger.log("Planilha validada com sucesso.");

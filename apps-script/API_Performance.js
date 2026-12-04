@@ -150,7 +150,8 @@ function doPost(e) {
     if (
       dados.comando !== "/performance" &&
       dados.comando !== "/sincronizacao" &&
-      dados.comando !== "/relatorio"
+      dados.comando !== "/relatorio" &&
+      dados.comando !== "/alertas"
     ) {
 
       return gerarErroAPIPerformance(
@@ -238,6 +239,18 @@ function doPost(e) {
       return gerarRespostaJSONPerformance(
 
         processarComandoRelatorio(dados)
+      );
+    }
+
+    // ====================================
+    // ROTA DE ALERTAS PROATIVOS
+    // ====================================
+
+    if (dados.comando === "/alertas") {
+
+      return gerarRespostaJSONPerformance(
+
+        processarComandoAlertas(dados)
       );
     }
 
