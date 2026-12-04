@@ -51,6 +51,18 @@ const {
   formatarRelatorioConsistencia
 } = require("./consistencia");
 
+const {
+  consultarStatusSincronizacao,
+  consultarHistoricoSincronizacao,
+  simularSincronizacao,
+  formatarRelatorioSincronizacao
+} = require("./sincronizacao");
+
+const {
+  gerarRelatorioPerformance,
+  publicarRelatorioAppsScript
+} = require("./relatorios");
+
 // ========================================
 // CONFIGURAÇÕES DO SERVIDOR
 // ========================================
@@ -58,6 +70,17 @@ const {
 const app = express();
 
 const VERSAO = "4.0";
+
+const CONFIG_AGENDAMENTO_SIMULACAO = Object.freeze({
+  habilitado: false,
+  intervaloMs: 60 * 60 * 1000
+});
+
+const CONFIG_AGENDAMENTO_RELATORIO = Object.freeze({
+  habilitado: false,
+  fusoHorario: "America/Sao_Paulo",
+  intervaloMs: 60 * 1000
+});
 
 const PORT = Number(
   process.env.PORT || 3001
@@ -507,6 +530,30 @@ function gerarMensagemAjuda() {
 
     "",
 
+    "*9. SINCRONIZAÇÃO — SOMENTE CONSULTA E SIMULAÇÃO*",
+
+    "`/sincronizacao status`",
+
+    "`/sincronizacao simular`",
+
+    "`/sincronizacao historico [limite]`",
+
+    "`/sincronizacao ajuda`",
+
+    "",
+
+    "*10. RELATÓRIOS AUTOMATIZADOS*",
+
+    "`/relatorio gerencial`",
+
+    "`/relatorio executivo`",
+
+    "`/relatorio enviar`",
+
+    "`/relatorio ajuda`",
+
+    "",
+
     "ℹ️ Consultas diretas não utilizam IA.",
 
     "ℹ️ Consultas do Metabase utilizam PostgreSQL.",
@@ -564,6 +611,145 @@ function gerarMensagemProcessamento(modo) {
 
     "⏳ Processando solicitação...";
 
+}
+
+// ========================================
+// COMANDOS DE SINCRONIZAÇÃO NO SLACK
+// ========================================
+
+function identificarComandoRelatorio(texto) {
+  const comando = normalizarTexto(texto);
+
+  if (
+    !comando ||
+    comando === "ajuda" ||
+    comando === "help"
+  ) {
+    return { acao: "ajuda" };
+  }
+
+  if (
+    ["gerencial", "executivo", "enviar"].includes(comando)
+  ) {
+    return { acao: comando };
+  }
+
+  return { acao: "invalido" };
+}
+
+function gerarAjudaRelatorio() {
+  return [
+    "*Relatórios automatizados de performance*",
+    "`/relatorio gerencial` — gera e atualiza o relatório gerencial.",
+    "`/relatorio executivo` — gera e atualiza o resumo executivo.",
+    "`/relatorio enviar` — atualiza as abas e distribui pelo Slack e e-mail configurados.",
+    "`/relatorio ajuda` — mostra estes comandos.",
+    "O agendamento diário às 9h (America/Sao_Paulo), em dias úteis, está desativado."
+  ].join("\n");
+}
+
+function identificarComandoSincronizacao(texto) {
+  const partes = normalizarTexto(texto)
+    .split(" ")
+    .filter(Boolean);
+
+  if (
+    partes.length === 0 ||
+    partes[0] === "ajuda" ||
+    partes[0] === "help"
+  ) {
+    return { acao: "ajuda" };
+  }
+
+  if (
+    ["status", "simular"].includes(partes[0]) &&
+    partes.length === 1
+  ) {
+    return { acao: partes[0] };
+  }
+
+  if (
+    partes[0] === "historico" &&
+    partes.length <= 2
+  ) {
+    if (partes.length === 1) {
+      return { acao: "historico", limite: 10 };
+    }
+
+    if (/^\d+$/.test(partes[1])) {
+      const limite = Number(partes[1]);
+
+      if (
+        Number.isSafeInteger(limite) &&
+        limite >= 1 &&
+        limite <= 50
+      ) {
+        return { acao: "historico", limite };
+      }
+    }
+  }
+
+  return { acao: "invalido" };
+}
+
+function gerarAjudaSincronizacao() {
+  return [
+    "*Comandos de sincronização*",
+    "`/sincronizacao status` — consulta configuração e bloqueio de escrita.",
+    "`/sincronizacao simular` — extrai do Metabase e envia uma simulação autenticada; não grava os dados principais.",
+    "`/sincronizacao historico [limite]` — consulta até 50 registros (padrão: 10).",
+    "Agendamento automático de simulações: desativado por padrão.",
+    "A escrita de produção não é disponibilizada por estes comandos."
+  ].join("\n");
+}
+
+function formatarStatusSincronizacao(status) {
+  const seguranca = status.seguranca || {};
+  const ultimaExecucao = status.ultimaExecucao;
+
+  return [
+    "📡 *STATUS DA SINCRONIZAÇÃO*",
+    `Versão do motor: ${escaparSlack(status.versao || "-")}`,
+    `Protocolo: ${escaparSlack(seguranca.versaoProtocolo || "-")}`,
+    `Escrita de produção: ${status.escritaHabilitada ? "HABILITADA" : "BLOQUEADA"}`,
+    `HMAC configurado: ${seguranca.hmacConfigurado ? "SIM" : "NÃO"}`,
+    `Aprovação obrigatória: ${seguranca.aprovacaoObrigatoria ? "SIM" : "NÃO"}`,
+    `Nonce obrigatório: ${seguranca.nonceObrigatorio ? "SIM" : "NÃO"}`,
+    `Validação do cliente: ${escaparSlack(status.validacaoCliente?.classificacao || "-")}`,
+    `Último registro: ${ultimaExecucao ? escaparSlack(ultimaExecucao.status || "-") : "nenhum"}`
+  ].join("\n");
+}
+
+function formatarHistoricoSincronizacao(historico) {
+  if (!Array.isArray(historico) || historico.length === 0) {
+    return "📚 *HISTÓRICO DA SINCRONIZAÇÃO*\nNenhum registro encontrado.";
+  }
+
+  const linhas = [
+    "📚 *HISTÓRICO DA SINCRONIZAÇÃO*",
+    ...historico.map(registro => {
+      const id = escaparSlack(
+        registro.id_sincronizacao || "-"
+      );
+      const status = escaparSlack(
+        registro.status || "-"
+      );
+      const modo = escaparSlack(
+        registro.modo || "-"
+      );
+      const data = escaparSlack(
+        registro.data_inicio || "-"
+      );
+
+      return (
+        `• ${data} | ${status} (${modo}) | ID: ${id} | ` +
+        `extraídos: ${registro.registros_extraidos ?? "-"} | ` +
+        `atualizados: ${registro.registros_atualizados ?? "-"}`
+      );
+    })
+  ];
+
+  return linhas.join("\n");
 }
 
 // ========================================
@@ -1105,6 +1291,257 @@ app.get("/", (req, res) => {
 });
 
 // ========================================
+// COMANDOS DE SINCRONIZAÇÃO DO SLACK
+// ========================================
+
+slackApp.command(
+  "/relatorio",
+  async ({ command, ack, respond }) => {
+    await ack();
+
+    const solicitacao =
+      identificarComandoRelatorio(command.text);
+
+    if (solicitacao.acao === "ajuda") {
+      await respond({
+        response_type: "ephemeral",
+        text: gerarAjudaRelatorio()
+      });
+      return;
+    }
+
+    if (solicitacao.acao === "invalido") {
+      await respond({
+        response_type: "ephemeral",
+        text:
+          "Comando inválido.\n\n" +
+          gerarAjudaRelatorio()
+      });
+      return;
+    }
+
+    let processamentoEnviado = false;
+
+    try {
+      const mensagensProcessamento = {
+        gerencial: "Consultando Metabase e gerando o relatório gerencial...",
+        executivo: "Consultando Metabase e preparando o resumo executivo...",
+        enviar:
+          "Gerando os relatórios, atualizando as abas configuradas e enviando aos destinos autorizados..."
+      };
+
+      await respond({
+        response_type: "ephemeral",
+        text: mensagensProcessamento[solicitacao.acao]
+      });
+      processamentoEnviado = true;
+
+      const relatorio =
+        await gerarRelatorioPerformance();
+
+      const acaoAppsScript =
+        solicitacao.acao === "enviar"
+          ? "distribuir"
+          : "atualizar";
+
+      const resultado =
+        await publicarRelatorioAppsScript(
+          acaoAppsScript,
+          relatorio
+        );
+
+      if (!resultado.atualizado) {
+        throw new Error(
+          resultado.erro ||
+          "As abas dos relatórios não foram atualizadas."
+        );
+      }
+
+      let mensagem;
+
+      if (solicitacao.acao === "gerencial") {
+        mensagem =
+          relatorio.textoGerencial +
+          "\n\nAbas Relatorio_Gerencial e Resumo_Executivo atualizadas.";
+      } else if (solicitacao.acao === "executivo") {
+        mensagem =
+          relatorio.textoExecutivo +
+          "\n\nAbas Relatorio_Gerencial e Resumo_Executivo atualizadas.";
+      } else {
+        const slackEnviado =
+          resultado.envios?.slack?.sucesso === true;
+        const emailEnviado =
+          resultado.envios?.email?.sucesso === true;
+
+        mensagem = [
+          resultado.sucesso
+            ? "✅ Relatórios atualizados e distribuídos."
+            : "⚠️ Relatórios atualizados, mas a distribuição ficou parcial.",
+          `Slack configurado: ${slackEnviado ? "enviado" : "não confirmado"}.`,
+          `E-mail autorizado: ${emailEnviado ? "enviado" : "não confirmado"}.`,
+          "Não houve novas tentativas automáticas."
+        ].join("\n");
+      }
+
+      await respond({
+        response_type: "ephemeral",
+        replace_original: processamentoEnviado,
+        text: mensagem
+      });
+    } catch (erro) {
+      console.error(
+        "ERRO NO COMANDO DE RELATÓRIO:",
+        erro.message
+      );
+
+      try {
+        await respond({
+          response_type: "ephemeral",
+          replace_original: processamentoEnviado,
+          text:
+            "❌ Não foi possível concluir o relatório. " +
+            "Confira a disponibilidade do Metabase e do Apps Script. " +
+            "Nenhum reenvio automático foi realizado."
+        });
+      } catch (erroSlack) {
+        console.error(
+          "ERRO AO RESPONDER RELATÓRIO NO SLACK:",
+          erroSlack.message
+        );
+      }
+    }
+  }
+);
+
+// ========================================
+// COMANDOS DE SINCRONIZAÇÃO DO SLACK
+// ========================================
+
+slackApp.command(
+  "/sincronizacao",
+  async ({ command, ack, respond }) => {
+    await ack();
+
+    const solicitacao =
+      identificarComandoSincronizacao(command.text);
+
+    if (solicitacao.acao === "ajuda") {
+      await respond({
+        response_type: "ephemeral",
+        text: gerarAjudaSincronizacao()
+      });
+      return;
+    }
+
+    if (solicitacao.acao === "invalido") {
+      await respond({
+        response_type: "ephemeral",
+        text:
+          "Comando inválido.\n\n" +
+          gerarAjudaSincronizacao()
+      });
+      return;
+    }
+
+    let processamentoEnviado = false;
+
+    try {
+      const mensagensProcessamento = {
+        status: "Consultando o status da sincronização...",
+        simular:
+          "Executando uma simulação autenticada. Nenhuma escrita de produção será solicitada...",
+        historico: "Consultando o histórico da sincronização..."
+      };
+
+      await respond({
+        response_type: "ephemeral",
+        text: mensagensProcessamento[solicitacao.acao]
+      });
+      processamentoEnviado = true;
+
+      let mensagem;
+
+      if (solicitacao.acao === "status") {
+        const status =
+          await consultarStatusSincronizacao();
+
+        if (!status.sucesso) {
+          throw new Error(
+            status.erro ||
+            status.mensagem ||
+            "O servidor não confirmou o status."
+          );
+        }
+
+        mensagem =
+          formatarStatusSincronizacao(status);
+      } else if (solicitacao.acao === "simular") {
+        const resultado =
+          await simularSincronizacao();
+
+        mensagem =
+          formatarRelatorioSincronizacao(resultado);
+
+        if (!resultado.sucesso) {
+          mensagem +=
+            "\n\nConfira o histórico antes de repetir. " +
+            "Nenhuma tentativa automática será feita.";
+        }
+      } else {
+        const resultado =
+          await consultarHistoricoSincronizacao(
+            solicitacao.limite
+          );
+
+        if (!resultado.sucesso) {
+          throw new Error(
+            resultado.erro ||
+            resultado.mensagem ||
+            "O servidor não confirmou o histórico."
+          );
+        }
+
+        mensagem =
+          formatarHistoricoSincronizacao(
+            resultado.historico
+          );
+      }
+
+      await respond({
+        response_type: "ephemeral",
+        replace_original: processamentoEnviado,
+        text: mensagem
+      });
+    } catch (erro) {
+      console.error(
+        "ERRO NO COMANDO DE SINCRONIZAÇÃO:",
+        erro.message
+      );
+
+      const orientacao =
+        solicitacao.acao === "simular"
+          ? " Confira o histórico antes de repetir; nenhuma nova tentativa automática foi feita."
+          : "";
+
+      try {
+        await respond({
+          response_type: "ephemeral",
+          replace_original: processamentoEnviado,
+          text:
+            "❌ Não foi possível confirmar a solicitação de sincronização." +
+            orientacao
+        });
+      } catch (erroSlack) {
+        console.error(
+          "ERRO AO RESPONDER SINCRONIZAÇÃO NO SLACK:",
+          erroSlack.message
+        );
+      }
+    }
+  }
+);
+
+// ========================================
 // COMANDO PRINCIPAL DO SLACK
 // ========================================
 
@@ -1278,6 +1715,174 @@ slackApp.command(
 );
 
 // ========================================
+// AGENDAMENTO OPCIONAL DE SIMULAÇÃO
+// ========================================
+
+function iniciarAgendamentoSimulacao() {
+  if (!CONFIG_AGENDAMENTO_SIMULACAO.habilitado) {
+    console.log(
+      "[AGENDAMENTO] Simulação automática desativada."
+    );
+    return;
+  }
+
+  const agendarProximaSimulacao = () => {
+    setTimeout(async () => {
+      try {
+        const resultado =
+          await simularSincronizacao();
+
+        if (
+          resultado.sucesso !== true ||
+          resultado.historicoRegistrado !== true
+        ) {
+          throw new Error(
+            "Simulação ou registro no histórico não confirmado."
+          );
+        }
+
+        console.log(
+          "[AGENDAMENTO] Simulação concluída e registrada."
+        );
+
+        agendarProximaSimulacao();
+      } catch (erro) {
+        console.error(
+          "[AGENDAMENTO] Simulação interrompida; " +
+          "não haverá repetição automática:",
+          erro.message
+        );
+      }
+    }, CONFIG_AGENDAMENTO_SIMULACAO.intervaloMs);
+  };
+
+  console.log(
+    "[AGENDAMENTO] Simulação ativada; intervalo: " +
+    `${CONFIG_AGENDAMENTO_SIMULACAO.intervaloMs / 60000} minutos.`
+  );
+  agendarProximaSimulacao();
+}
+
+function obterHorarioLocalRelatorios(agora = new Date()) {
+  const partes = new Intl.DateTimeFormat("en-US", {
+    timeZone: CONFIG_AGENDAMENTO_RELATORIO.fusoHorario,
+    weekday: "short",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23"
+  }).formatToParts(agora);
+
+  const valores = Object.fromEntries(
+    partes.map(parte => [parte.type, parte.value])
+  );
+
+  return {
+    dia: `${valores.year}-${valores.month}-${valores.day}`,
+    semana: valores.weekday,
+    hora: Number(valores.hour),
+    minuto: Number(valores.minute)
+  };
+}
+
+async function iniciarAgendamentoRelatorios() {
+  if (!CONFIG_AGENDAMENTO_RELATORIO.habilitado) {
+    console.log(
+      "[RELATÓRIOS] Agendamento diário desativado."
+    );
+    return;
+  }
+
+  try {
+    const verificacao =
+      await publicarRelatorioAppsScript(
+        "verificar_agendamento"
+      );
+
+    if (
+      verificacao.sucesso !== true ||
+      verificacao.agendamentoSeguro !== true
+    ) {
+      console.error(
+        "[RELATÓRIOS] Agendamento não iniciado: " +
+        "há gatilho existente ou a verificação remota falhou."
+      );
+      return;
+    }
+  } catch (erro) {
+    console.error(
+      "[RELATÓRIOS] Agendamento não iniciado; " +
+      "não foi possível verificar gatilhos existentes:",
+      erro.message
+    );
+    return;
+  }
+
+  let ultimoDiaAgendado = null;
+
+  const verificarHorario = async () => {
+    const horario =
+      obterHorarioLocalRelatorios();
+
+    const diaUtil =
+      ["Mon", "Tue", "Wed", "Thu", "Fri"]
+        .includes(horario.semana);
+
+    if (
+      diaUtil &&
+      horario.hora === 9 &&
+      horario.minuto <= 5 &&
+      ultimoDiaAgendado !== horario.dia
+    ) {
+      ultimoDiaAgendado = horario.dia;
+
+      try {
+        const relatorio =
+          await gerarRelatorioPerformance();
+
+        const resultado =
+          await publicarRelatorioAppsScript(
+            "distribuir_agendado",
+            relatorio
+          );
+
+        if (
+          resultado.sucesso !== true ||
+          resultado.atualizado !== true
+        ) {
+          throw new Error(
+            "Geração ou distribuição diária não confirmada."
+          );
+        }
+
+        console.log(
+          "[RELATÓRIOS] Relatório diário atualizado e distribuído."
+        );
+      } catch (erro) {
+        console.error(
+          "[RELATÓRIOS] Falha no agendamento de hoje; " +
+          "não haverá repetição automática:",
+          erro.message
+        );
+      }
+    }
+
+    setTimeout(
+      verificarHorario,
+      CONFIG_AGENDAMENTO_RELATORIO.intervaloMs
+    );
+  };
+
+  console.log(
+    "[RELATÓRIOS] Agendamento ativo: dias úteis às 9h " +
+    `(${CONFIG_AGENDAMENTO_RELATORIO.fusoHorario}).`
+  );
+  verificarHorario();
+}
+
+// ========================================
 // INICIAR SERVIDOR
 // ========================================
 
@@ -1356,6 +1961,9 @@ async function iniciarServidor() {
 
     });
 
+    iniciarAgendamentoSimulacao();
+    iniciarAgendamentoRelatorios();
+
     servidor.on("error", erro => {
 
       console.error(
@@ -1394,7 +2002,19 @@ module.exports = {
 
   identificarComandoMetabase,
 
+  identificarComandoRelatorio,
+
+  identificarComandoSincronizacao,
+
   gerarMensagemAjuda,
+
+  gerarAjudaRelatorio,
+
+  gerarAjudaSincronizacao,
+
+  formatarStatusSincronizacao,
+
+  formatarHistoricoSincronizacao,
 
   formatarPerformanceMetabase,
 
